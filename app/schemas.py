@@ -23,6 +23,7 @@ class CustomerOut(BaseModel):
     email: str
     name: str
     credit_balance_cents: int
+    version: int = 1
     created_at: datetime
 
 
@@ -82,6 +83,8 @@ class SubscriptionOut(BaseModel):
     plan_id: str
     status: str
     billing_anchor_day: int
+    started_at: datetime
+    version: int = 1
     current_period_start: datetime
     current_period_end: datetime
     trial_end: datetime | None
@@ -138,6 +141,7 @@ class PaymentAttemptOut(BaseModel):
     gateway_ref: str | None
     attempted_at: datetime
     next_retry_at: datetime | None
+    claimed_at: datetime | None = None
 
 
 class BillingRunOut(BaseModel):
@@ -145,6 +149,17 @@ class BillingRunOut(BaseModel):
     invoices_overdue: int
     subscriptions_canceled: int
     subscriptions_activated: int
+    trials_converted: int = 0
+
+
+class DunningRunOut(BaseModel):
+    due: int
+    claimed: int
+    reclaimed: int
+    succeeded: int
+    failed: int
+    errors: int
+    skipped: int
 
 
 class MetricsOut(BaseModel):

@@ -15,6 +15,7 @@ from app.schemas import (
     CustomerCreate,
     CustomerCreatedOut,
     CustomerOut,
+    DunningRunOut,
     InvoiceOut,
     MetricsOut,
     PaymentAttemptCreate,
@@ -288,6 +289,26 @@ def billing_run(
 ):
     summary = services.run_billing_cycle(db, customer, now)
     return BillingRunOut(**summary)
+
+
+@router.post("/billing/dunning/run", response_model=DunningRunOut)
+def dunning_run(
+    now: datetime | None = Query(default=None),
+    success: bool = Query(default=True),
+    db: Session = Depends(get_db),
+    customer: Customer = Depends(get_current_customer),
+):
+    """Execute due dunning retries via the simulated gateway.
+
+    ``success`` scripts the simulated outcome, mirroring the manual
+    payment-attempt endpoint; no real gateway is called.
+    """
+    from app.gateway import SimulatedGateway
+
+    summary = services.dispatch_due_retries(
+        db, SimulatedGateway(success), now=now, customer_id=customer.id
+    )
+    return DunningRunOut(**summary)
 
 
 @router.get("/metrics", response_model=MetricsOut)

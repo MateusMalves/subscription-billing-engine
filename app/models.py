@@ -8,9 +8,11 @@ from sqlalchemy import (
     CheckConstraint,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -29,10 +31,15 @@ class Customer(Base):
     name: Mapped[str] = mapped_column(String(200))
     api_key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     credit_balance_cents: Mapped[int] = mapped_column(Integer, default=0)
+    # Optimistic-locking version: concurrent credit-balance updates in
+    # two sessions cannot both commit on top of the same read.
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime)
     deleted_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime, nullable=True, default=None
     )
+
+    __mapper_args__ = {"version_id_col": version}
 
     subscriptions: Mapped[list[Subscription]] = relationship(
         back_populates="customer", cascade="all, delete-orphan"
@@ -68,6 +75,17 @@ class Subscription(Base):
             "billing_anchor_day BETWEEN 1 AND 31",
             name="ck_subscriptions_billing_anchor_day",
         ),
+        # One non-canceled subscription per customer, enforced by the
+        # database itself (partial unique index; supported by both
+        # PostgreSQL and SQLite). Canceled rows are excluded, so a
+        # customer can resubscribe after canceling, any number of times.
+        Index(
+            "uq_subscriptions_one_non_canceled_per_customer",
+            "customer_id",
+            unique=True,
+            sqlite_where=text("status != 'canceled'"),
+            postgresql_where=text("status != 'canceled'"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -88,6 +106,11 @@ class Subscription(Base):
     # advances are always computed from this anchor so a clamped month
     # (e.g. 31 Jan -> 28 Feb) does not drift the billing day to 28.
     billing_anchor_day: Mapped[int] = mapped_column(Integer)
+    # When the subscription (and its first period) started. Period
+    # validation derives the aligned period starts from this origin.
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    # Optimistic-locking version for concurrent plan/state changes.
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     current_period_start: Mapped[datetime] = mapped_column(UTCDateTime)
     current_period_end: Mapped[datetime] = mapped_column(UTCDateTime)
     trial_end: Mapped[datetime | None] = mapped_column(
@@ -98,6 +121,8 @@ class Subscription(Base):
         UTCDateTime, nullable=True, default=None
     )
     created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+    __mapper_args__ = {"version_id_col": version}
 
     customer: Mapped[Customer] = relationship(back_populates="subscriptions")
     plan: Mapped[Plan] = relationship()
@@ -183,6 +208,18 @@ class PaymentAttemptStatus:
 
 class PaymentAttempt(Base):
     __tablename__ = "payment_attempts"
+    __table_args__ = (
+        # At most one in-flight (pending) attempt per invoice: this row
+        # is the dunning dispatcher's atomic claim, so two concurrent
+        # dispatchers cannot charge the same retry.
+        Index(
+            "uq_payment_attempts_one_pending_per_invoice",
+            "invoice_id",
+            unique=True,
+            sqlite_where=text("status = 'pending'"),
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     invoice_id: Mapped[str] = mapped_column(ForeignKey("invoices.id"), index=True)
@@ -202,6 +239,15 @@ class PaymentAttempt(Base):
     attempted_at: Mapped[datetime] = mapped_column(UTCDateTime)
     next_retry_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime, nullable=True, default=None
+    )
+    # Dispatcher claim bookkeeping (pending attempts only): who claimed
+    # the retry and when, so a crashed dispatcher's claim can expire
+    # and be reclaimed instead of wedging the invoice forever.
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime, nullable=True, default=None
+    )
+    claim_token: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, default=None
     )
 
     invoice: Mapped[Invoice] = relationship(back_populates="payment_attempts")

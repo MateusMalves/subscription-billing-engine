@@ -19,8 +19,45 @@ Arredondamento é `ROUND_HALF_UP` via `Decimal`, determinístico entre bancos.
   débito do novo sobre a fração restante do período, em segundos exatos.
   Upgrade gera fatura de ajuste aberta; downgrade vira saldo de crédito
   aplicado à próxima fatura.
-- **Dunning puro e testado** (`app/dunning.py`): delays de retry
-  `[1, 3, 5, 7, 10]` dias, esgotamento da agenda e regra de grace period.
+- **Dunning com executor** (`app/dunning.py` + `dispatch_due_retries`):
+  delays de retry `[1, 3, 5, 7, 10]` dias separados da execução. O
+  dispatcher só cobra retry vencido (`next_retry_at <= now`, nunca
+  antes), para no esgotamento da agenda e registra cada resultado.
+  O claim é uma linha `pending` em `payment_attempts` protegida por
+  índice único parcial (uma pendente por fatura): dois dispatchers
+  concorrentes não cobram o mesmo retry, e claim de dispatcher que
+  caiu expira (TTL 15 min) e é reaproveitado. Exceção do gateway vira
+  tentativa falha com o próximo backoff, nada fica preso em `pending`.
+  Gateway é simulado (`app/gateway.py`); endpoint
+  `POST /billing/dunning/run` e CLI `python -m scripts.run_dunning`.
+- **Concorrência no banco, não só no serviço**: índice único parcial
+  garante uma subscription não-cancelada por customer (PostgreSQL e
+  SQLite; canceladas não contam, dá para reassinar). Troca de plano e
+  consumo de saldo de crédito usam lock de linha
+  (`SELECT ... FOR UPDATE`, ordem customer → subscription) no
+  PostgreSQL e coluna `version` de optimistic locking nos dois
+  bancos: mudança concorrente vira 409, e geração simultânea de
+  faturas de períodos diferentes disputando o mesmo saldo faz retry
+  sobre estado fresco — crédito nunca é aplicado duas vezes nem fica
+  negativo. Testes de corrida com sessões independentes em arquivo
+  SQLite; variantes PostgreSQL marcadas `postgres` (rodam na CI via
+  `DATABASE_URL`, ou localmente com `TEST_DATABASE_URL`).
+- **Ciclo de vida da trial**: trial precisa terminar dentro do
+  primeiro período. Ao atingir `trial_end`, o billing cycle cria a
+  primeira fatura do período inicial com vencimento em `trial_end`;
+  a subscription fica `trialing` aguardando o primeiro pagamento
+  (sucesso → `active`; falha → `past_due` + dunning). Trial expirada
+  sem pagamento além da graça cancela e marca a fatura
+  `uncollectible`; `cancel_at_period_end` durante a trial cancela em
+  `trial_end` sem fatura. Períodos não avançam enquanto a primeira
+  fatura não é paga.
+- **Validação de períodos de fatura**: `generate_invoice` só aceita
+  o período atual e períodos anteriores alinhados ao ciclo ancorado
+  (desde `started_at`, pelo intervalo do plano e
+  `billing_anchor_day`) — backfill de período perdido é permitido.
+  Período futuro, anterior ao início ou desalinhado é rejeitado
+  (400); período já faturado retorna a fatura existente
+  (idempotente); subscription cancelada rejeita (409).
 - **State machines explícitas**: subscription
   (`trialing → active ⇄ past_due`, `paused` reservado, `canceled`) e invoice
   (`open → paid | overdue → uncollectible`, `void` reservado), validadas no
@@ -102,8 +139,9 @@ curl -s localhost:8000/metrics -H "X-API-Key: $KEY"
 ```
 
 Scripts úteis: `python -m scripts.seed` (customer + planos + assinatura de
-demo) e `python -m scripts.run_billing_cycle [email]` (ciclo para um
-customer ou todos).
+demo), `python -m scripts.run_billing_cycle [email]` (ciclo para um
+customer ou todos) e `python -m scripts.run_dunning` (executor de
+retries vencidos; `SIMULATED_GATEWAY_SUCCESS=false` simula falha).
 
 ## Limitações honestas
 
@@ -113,13 +151,13 @@ customer ou todos).
 - **Bootstrap aberto**: `POST /customers` não exige auth (necessário para
   existir um primeiro customer). Em produção precisaria de provisioning
   administrativo; aqui é demo proposital e documentada.
-- **Uma subscription não-cancelada por customer**: regra aplicada na camada
-  de serviço (índice único parcial não é portável SQLite/PostgreSQL).
-  Sob concorrência extrema pode haver corrida entre duas criações
-  simultâneas — o esperado seria `SELECT ... FOR UPDATE` ou advisory lock.
-- **Trial**: `trial_end` é registrado e o pagamento da primeira fatura
-  converte `trialing → active`; não há job dedicado de expiração de trial
-  sem fatura — o ciclo de billing avança o período normalmente.
+- **Validação de período usa o intervalo do plano atual**: período
+  histórico gerado sob outro intervalo já existe como fatura e é
+  retornado; um período antigo não faturado de um intervalo anterior
+  pode ser rejeitado como desalinhado.
+- **Tentativa manual de pagamento** (`POST .../payment-attempts`)
+  continua sendo override do operador com resultado simulado; quem
+  respeita `next_retry_at` é o dispatcher de dunning.
 - **`paused` e `void` existem no modelo, sem endpoint**: reservados para
   evolução (pausa de assinatura e anulação de fatura), não implementados.
 - **Sem multi-moeda, sem cupons/descontos, sem relatórios fiscais**: preço
@@ -137,6 +175,7 @@ app/
   models.py     # SQLAlchemy models + enums de status
   pricing.py    # add_months, compute_tax, prorate (puros)
   dunning.py    # agenda de retries + grace period (puros)
+  gateway.py    # gateway simulado do dispatcher de dunning
   services.py   # regras de negócio e billing cycle
   security.py   # geração/hash de API key
   schemas.py    # Pydantic v2 (validação)
