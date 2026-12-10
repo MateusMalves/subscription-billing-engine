@@ -17,12 +17,32 @@ def _aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
-def add_months(dt: datetime, months: int) -> datetime:
-    """Add calendar months, clamping the day to the target month's length."""
+def add_months(
+    dt: datetime, months: int, anchor_day: int | None = None
+) -> datetime:
+    """Add calendar months, preserving the original billing anchor day.
+
+    The anchor is the day of month on which the subscription started.
+    When that day does not exist in the target month, the result is
+    clamped to the target month's last day *for that month only*:
+    31 Jan -> 28 Feb -> 31 Mar -> 30 Apr -> 31 May. Callers advancing
+    a subscription must always pass the persisted anchor instead of
+    deriving the day from the previous (possibly clamped) period end,
+    otherwise the billing day drifts (31 -> 28 -> 28 ...).
+
+    Policy for subscriptions started on the last day of a month: the
+    anchor is that literal day, not "month end". A subscription started
+    28 Feb keeps day 28 in March; one started 29 Feb (leap year) bills
+    on 29 Mar and clamps to 28 Feb in non-leap years, returning to 29
+    the following March. Only anchors 29-31 ever clamp.
+    """
+    anchor = dt.day if anchor_day is None else anchor_day
+    if not 1 <= anchor <= 31:
+        raise ValueError("anchor_day must be between 1 and 31")
     month_index = dt.month - 1 + months
     year = dt.year + month_index // 12
     month = month_index % 12 + 1
-    day = min(dt.day, calendar.monthrange(year, month)[1])
+    day = min(anchor, calendar.monthrange(year, month)[1])
     return dt.replace(year=year, month=month, day=day)
 
 

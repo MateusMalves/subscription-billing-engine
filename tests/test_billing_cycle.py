@@ -90,3 +90,36 @@ def test_resume_clears_cancel_at_period_end(client, customer_and_key, plans):
     client.post(f"/subscriptions/{sub['id']}/cancel", headers=headers)
     resumed = client.post(f"/subscriptions/{sub['id']}/resume", headers=headers).json()
     assert resumed["cancel_at_period_end"] is False
+
+
+def test_billing_cycle_preserves_anchor_day_31(client, customer_and_key, plans):
+    _, headers = customer_and_key
+    basic, _pro = plans
+    sub = client.post(
+        "/subscriptions",
+        headers=headers,
+        json={"plan_id": basic["id"], "start_at": "2026-01-31T00:00:00+00:00"},
+    ).json()
+    assert sub["billing_anchor_day"] == 31
+    assert sub["current_period_end"].startswith("2026-02-28T00:00:00")
+
+    # Advance past February and March in one run: 28 Feb -> 31 Mar ->
+    # 30 Apr, never drifting to the 28th.
+    run = client.post(
+        "/billing/run", headers=headers, params={"now": "2026-04-01T00:00:00+00:00"}
+    )
+    assert run.status_code == 200, run.text
+    assert run.json()["invoices_generated"] == 2
+
+    sub_after = client.get(f"/subscriptions/{sub['id']}", headers=headers).json()
+    assert sub_after["current_period_start"].startswith("2026-03-31T00:00:00")
+    assert sub_after["current_period_end"].startswith("2026-04-30T00:00:00")
+
+    invoices = client.get("/invoices", headers=headers).json()
+    periods = sorted(
+        (inv["period_start"][:10], inv["period_end"][:10]) for inv in invoices
+    )
+    assert periods == [
+        ("2026-02-28", "2026-03-31"),
+        ("2026-03-31", "2026-04-30"),
+    ]

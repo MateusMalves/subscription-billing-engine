@@ -81,6 +81,7 @@ class SubscriptionOut(BaseModel):
     customer_id: str
     plan_id: str
     status: str
+    billing_anchor_day: int
     current_period_start: datetime
     current_period_end: datetime
     trial_end: datetime | None

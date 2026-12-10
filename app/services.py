@@ -121,7 +121,7 @@ def create_subscription(
     if existing is not None:
         raise DomainError("customer already has a non-canceled subscription", 409)
     start = start_at or _now()
-    period_end = add_months(start, plan.interval_months)
+    period_end = add_months(start, plan.interval_months, anchor_day=start.day)
     trial_end = start + timedelta(days=trial_days) if trial_days > 0 else None
     subscription = Subscription(
         customer_id=customer.id,
@@ -129,6 +129,7 @@ def create_subscription(
         status=(
             SubscriptionStatus.TRIALING if trial_end else SubscriptionStatus.ACTIVE
         ),
+        billing_anchor_day=start.day,
         current_period_start=start,
         current_period_end=period_end,
         trial_end=trial_end,
@@ -287,7 +288,9 @@ def generate_invoice(
     plan = db.get(Plan, subscription.plan_id)
     assert customer is not None and plan is not None
 
-    period_end = add_months(period_start, plan.interval_months)
+    period_end = add_months(
+        period_start, plan.interval_months, anchor_day=subscription.billing_anchor_day
+    )
     tax = compute_tax(plan.price_cents, plan.tax_rate_bps)
     gross = plan.price_cents + tax
     credit_applied = min(customer.credit_balance_cents, gross)
@@ -498,6 +501,7 @@ def run_billing_cycle(
             subscription.current_period_end = add_months(
                 next_start,
                 db.get(Plan, subscription.plan_id).interval_months,  # type: ignore[union-attr]
+                anchor_day=subscription.billing_anchor_day,
             )
             db.commit()
 

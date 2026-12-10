@@ -5,6 +5,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Enum,
     ForeignKey,
     Integer,
@@ -62,6 +63,12 @@ class SubscriptionStatus:
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
+    __table_args__ = (
+        CheckConstraint(
+            "billing_anchor_day BETWEEN 1 AND 31",
+            name="ck_subscriptions_billing_anchor_day",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id"), index=True)
@@ -77,6 +84,10 @@ class Subscription(Base):
         ),
         default=SubscriptionStatus.ACTIVE,
     )
+    # Original day of month the subscription started on (1-31). Period
+    # advances are always computed from this anchor so a clamped month
+    # (e.g. 31 Jan -> 28 Feb) does not drift the billing day to 28.
+    billing_anchor_day: Mapped[int] = mapped_column(Integer)
     current_period_start: Mapped[datetime] = mapped_column(UTCDateTime)
     current_period_end: Mapped[datetime] = mapped_column(UTCDateTime)
     trial_end: Mapped[datetime | None] = mapped_column(

@@ -25,6 +25,18 @@ Arredondamento é `ROUND_HALF_UP` via `Decimal`, determinístico entre bancos.
   (`trialing → active ⇄ past_due`, `paused` reservado, `canceled`) e invoice
   (`open → paid | overdue → uncollectible`, `void` reservado), validadas no
   serviço — fatura paga recusa novas tentativas (409).
+- **Âncora de recorrência mensal** (`Subscription.billing_anchor_day`):
+  o dia original de início da assinatura é persistido e todo avanço de
+  período é calculado a partir dele, nunca do fim do período anterior.
+  Assinatura iniciada em 31/01 fatura 28/02 (29/02 em ano bissexto),
+  volta para 31/03, 30/04, 31/05 — sem deriva acumulada para o dia 28.
+  Política para início no último dia do mês: a âncora é o dia literal,
+  não "fim do mês" — quem assina em 28/02 fatura dia 28 em março; quem
+  assina em 29/02 fatura dia 29, limitando a 28/02 em anos não
+  bissextos e voltando a 29 em março. Só âncoras 29–31 sofrem clamp,
+  e só no mês em que o dia não existe. A migration
+  `c4f1a2b3d5e6` faz backfill pelo dia da fatura mais antiga da
+  assinatura (ou de `current_period_start` se não houver fatura).
 - **Billing cycle** (`services.run_billing_cycle`): avança períodos vencidos
   gerando faturas, marca `open` vencidas como `overdue`, aplica
   `cancel_at_period_end` e cancela subscription `past_due` além da graça
