@@ -142,6 +142,8 @@ class PaymentAttemptOut(BaseModel):
     attempted_at: datetime
     next_retry_at: datetime | None
     claimed_at: datetime | None = None
+    idempotency_key: str | None = None
+    failure_reason: str | None = None
 
 
 class BillingRunOut(BaseModel):

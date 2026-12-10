@@ -26,10 +26,24 @@ Arredondamento é `ROUND_HALF_UP` via `Decimal`, determinístico entre bancos.
   O claim é uma linha `pending` em `payment_attempts` protegida por
   índice único parcial (uma pendente por fatura): dois dispatchers
   concorrentes não cobram o mesmo retry, e claim de dispatcher que
-  caiu expira (TTL 15 min) e é reaproveitado. Exceção do gateway vira
-  tentativa falha com o próximo backoff, nada fica preso em `pending`.
-  Gateway é simulado (`app/gateway.py`); endpoint
-  `POST /billing/dunning/run` e CLI `python -m scripts.run_dunning`.
+  caiu expira (TTL 15 min) e é reaproveitado. Qualquer exceção do
+  gateway (não só recusa nem só `GatewayError`) vira tentativa falha
+  com `failure_reason` registrado e o próximo backoff; nada fica
+  preso em `pending` e uma fatura ruim não para o resto do run. O
+  claim persiste uma `idempotency_key` antes da chamada: reclaim de
+  claim expirado e retry após erro de desfecho desconhecido
+  reutilizam a mesma chave, então cobrança ambígua (gateway cobrou,
+  resposta se perdeu) não debita duas vezes num gateway que honra
+  idempotency keys — o simulado honra, com ledger por chave
+  (`charges` = débitos reais, `requests` = chamadas). Recusa
+  definitiva ganha chave nova. Gateway é simulado
+  (`app/gateway.py`); endpoint `POST /billing/dunning/run`, CLI
+  `python -m scripts.run_dunning` e worker autônomo
+  `python -m app.dunning_worker` (loop a cada
+  `DUNNING_WORKER_INTERVAL_SECONDS`, padrão 60s, logs JSON, SIGTERM
+  encerra após o ciclo atual, erro num ciclo não mata o worker;
+  serviço `dunning-worker` no Compose, seguro escalar pelo claim
+  atômico).
 - **Concorrência no banco, não só no serviço**: índice único parcial
   garante uma subscription não-cancelada por customer (PostgreSQL e
   SQLite; canceladas não contam, dá para reassinar). Troca de plano e
@@ -58,6 +72,14 @@ Arredondamento é `ROUND_HALF_UP` via `Decimal`, determinístico entre bancos.
   Período futuro, anterior ao início ou desalinhado é rejeitado
   (400); período já faturado retorna a fatura existente
   (idempotente); subscription cancelada rejeita (409).
+- **Fatura coberta por crédito liquida sem gateway**: total zerado
+  por saldo de crédito (exato ou maior, resto fica no saldo) nasce
+  `paid`, com tentativa de valor 0 e `gateway_ref="credit_balance"`
+  registrando a liquidação, sem entrar em dunning nem vencer.
+  Crédito parcial cobra só o restante. Vale também para fatura de
+  ajuste de troca de plano e para a primeira fatura da trial
+  (ativa a assinatura). Faturas zero legadas ainda abertas são
+  liquidadas pelo billing cycle.
 - **State machines explícitas**: subscription
   (`trialing → active ⇄ past_due`, `paused` reservado, `canceled`) e invoice
   (`open → paid | overdue → uncollectible`, `void` reservado), validadas no
@@ -175,7 +197,8 @@ app/
   models.py     # SQLAlchemy models + enums de status
   pricing.py    # add_months, compute_tax, prorate (puros)
   dunning.py    # agenda de retries + grace period (puros)
-  gateway.py    # gateway simulado do dispatcher de dunning
+  gateway.py    # gateway simulado idempotente do dispatcher
+  dunning_worker.py # worker autônomo do dispatcher (loop + SIGTERM)
   services.py   # regras de negócio e billing cycle
   security.py   # geração/hash de API key
   schemas.py    # Pydantic v2 (validação)

@@ -276,6 +276,9 @@ def change_plan(
     adjustment_invoice: Invoice | None = None
     if result.net_cents > 0:
         tax = compute_tax(result.net_cents, new_plan.tax_rate_bps)
+        gross = result.net_cents + tax
+        credit_applied = min(max(customer.credit_balance_cents, 0), gross)
+        customer.credit_balance_cents -= credit_applied
         adjustment_invoice = Invoice(
             subscription_id=subscription.id,
             customer_id=customer.id,
@@ -283,8 +286,8 @@ def change_plan(
             period_end=subscription.current_period_end,
             subtotal_cents=result.net_cents,
             tax_cents=tax,
-            credit_applied_cents=0,
-            total_cents=result.net_cents + tax,
+            credit_applied_cents=credit_applied,
+            total_cents=gross - credit_applied,
             status=InvoiceStatus.OPEN,
             due_date=_now(),
             created_at=_now(),
@@ -317,6 +320,20 @@ def change_plan(
                 created_at=_now(),
             )
         )
+        if credit_applied:
+            db.add(
+                InvoiceLineItem(
+                    invoice_id=adjustment_invoice.id,
+                    kind="credit_applied",
+                    description="Customer credit balance applied",
+                    amount_cents=-credit_applied,
+                    created_at=_now(),
+                )
+            )
+        if adjustment_invoice.total_cents == 0:
+            _settle_credit_covered(
+                db, adjustment_invoice, subscription, _now()
+            )
     elif result.net_cents < 0:
         customer.credit_balance_cents += -result.net_cents
 
@@ -392,6 +409,52 @@ def _validate_period_start(
             "period_start is not aligned to the subscription billing cycle",
             400,
         )
+
+
+def _maybe_activate(db: Session, subscription: Subscription) -> None:
+    """Activate a trialing/past_due subscription once nothing is owed."""
+    if subscription.status not in (
+        SubscriptionStatus.TRIALING,
+        SubscriptionStatus.PAST_DUE,
+    ):
+        return
+    still_owed = db.scalar(
+        select(func.count(Invoice.id)).where(
+            Invoice.subscription_id == subscription.id,
+            Invoice.status.in_([InvoiceStatus.OPEN, InvoiceStatus.OVERDUE]),
+            Invoice.total_cents > 0,
+        )
+    )
+    if not still_owed:
+        subscription.status = SubscriptionStatus.ACTIVE
+        subscription.trial_end = None
+
+
+def _settle_credit_covered(
+    db: Session, invoice: Invoice, subscription: Subscription, at: datetime
+) -> None:
+    """Settle a zero-total invoice covered by credit, no gateway call.
+
+    The settlement is recorded as a succeeded zero-amount attempt with
+    ``gateway_ref="credit_balance"`` so the audit trail says plainly
+    that credit, not a card charge, paid this invoice. It never
+    enters dunning: dispatch only claims invoices with total > 0.
+    Caller commits.
+    """
+    invoice.status = InvoiceStatus.PAID
+    invoice.paid_at = at
+    db.add(
+        PaymentAttempt(
+            invoice_id=invoice.id,
+            amount_cents=0,
+            status=PaymentAttemptStatus.SUCCEEDED,
+            gateway_ref="credit_balance",
+            attempted_at=at,
+            next_retry_at=None,
+        )
+    )
+    db.flush()
+    _maybe_activate(db, subscription)
 
 
 def generate_invoice(
@@ -525,6 +588,10 @@ def _generate_invoice(
                     created_at=_now(),
                 )
             )
+        if invoice.total_cents == 0:
+            # Fully covered by credit (or a zero-price plan): settle
+            # now, without a gateway attempt or dunning.
+            _settle_credit_covered(db, invoice, subscription, _now())
         try:
             db.commit()
         except (StaleDataError, IntegrityError):
@@ -586,7 +653,7 @@ def record_payment_attempt(
             invoice_id=invoice.id,
             amount_cents=0,
             status=PaymentAttemptStatus.SUCCEEDED,
-            gateway_ref=gateway_ref,
+            gateway_ref=gateway_ref or "credit_balance",
             attempted_at=attempted_at or _now(),
             next_retry_at=None,
         )
@@ -755,6 +822,22 @@ def run_billing_cycle(
             )
             db.commit()
 
+        # Legacy zero-total invoices (generated before credit
+        # settlement existed) settle here instead of going overdue.
+        for invoice in db.scalars(
+            select(Invoice).where(
+                Invoice.customer_id == customer.id,
+                Invoice.status.in_(
+                    [InvoiceStatus.OPEN, InvoiceStatus.OVERDUE]
+                ),
+                Invoice.total_cents == 0,
+            )
+        ).all():
+            sub = db.get(Subscription, invoice.subscription_id)
+            if sub is not None:
+                _settle_credit_covered(db, invoice, sub, at)
+        db.commit()
+
         # Overdue invoices belonging to this customer
         overdue = list(
             db.scalars(
@@ -892,6 +975,17 @@ def _claim_retry(
 
     token = str(_uuid.uuid4())
     latest = _latest_attempt(db, invoice.id)
+    # Idempotency key for this logical charge. Reclaiming a stale
+    # claim reuses the crashed attempt's key (the gateway may already
+    # have charged it). A retry after an unknown-outcome error also
+    # reuses that attempt's key, for the same reason. Only a retry
+    # after a definite decline gets a fresh key.
+    reuse_key = None
+    if latest is not None and latest.idempotency_key and (
+        latest.status == PaymentAttemptStatus.PENDING
+        or latest.failure_reason is not None
+    ):
+        reuse_key = latest.idempotency_key
     if latest is not None and latest.status == PaymentAttemptStatus.PENDING:
         claimed_at = latest.claimed_at
         if claimed_at is not None and claimed_at > at - claim_ttl:
@@ -903,7 +997,12 @@ def _claim_retry(
                 PaymentAttempt.status == PaymentAttemptStatus.PENDING,
                 PaymentAttempt.claim_token == latest.claim_token,
             )
-            .values(claim_token=token, claimed_at=at, attempted_at=at)
+            .values(
+                claim_token=token,
+                claimed_at=at,
+                attempted_at=at,
+                idempotency_key=reuse_key or str(_uuid.uuid4()),
+            )
         )
         result = db.execute(stmt)
         if result.rowcount != 1:
@@ -922,6 +1021,7 @@ def _claim_retry(
         next_retry_at=None,
         claimed_at=at,
         claim_token=token,
+        idempotency_key=reuse_key or str(_uuid.uuid4()),
     )
     db.add(attempt)
     try:
@@ -941,6 +1041,7 @@ def _finalize_retry(
     success: bool,
     gateway_ref: str,
     at: datetime,
+    failure_reason: str | None = None,
 ) -> bool:
     """Record a claimed attempt's outcome; False if the claim was lost."""
     for _try in range(3):
@@ -979,6 +1080,7 @@ def _finalize_retry(
                 ),
                 gateway_ref=gateway_ref,
                 next_retry_at=next_retry,
+                failure_reason=failure_reason,
             )
         )
         if result.rowcount != 1:
@@ -1029,11 +1131,16 @@ def dispatch_due_retries(
     retries whose ``next_retry_at`` has arrived, never earlier, and
     stops when the schedule is exhausted (``next_retry_at is None``).
     Each claim is committed before the gateway call, the outcome is
-    recorded on the attempt row, and a gateway exception is recorded
-    as a failed attempt with the next backoff step, so nothing is
-    left wedged in ``pending``.
+    recorded on the attempt row, and any gateway exception is
+    recorded as a failed attempt (with ``failure_reason``) with the
+    next backoff step, so nothing is left wedged in ``pending``.
+    The claim persists an idempotency key before the gateway call;
+    reclaiming a stale claim or retrying after an unknown-outcome
+    error reuses that key, so an ambiguous charge (gateway charged,
+    response lost) is never debited twice by a gateway that honors
+    idempotency keys.
     """
-    from app.gateway import ChargeRequest, GatewayError
+    from app.gateway import ChargeRequest
 
     at = _aware(now) if now else _now()
     summary = {
@@ -1102,12 +1209,6 @@ def dispatch_due_retries(
             continue  # exhausted, or not due yet (a newer failure won)
         summary["due"] += 1
 
-        request = ChargeRequest(
-            invoice_id=invoice.id,
-            customer_id=invoice.customer_id,
-            subscription_id=invoice.subscription_id,
-            amount_cents=invoice.total_cents,
-        )
         claim = _claim_retry(db, invoice, at, claim_ttl)
         if claim is None:
             summary["skipped"] += 1
@@ -1116,15 +1217,42 @@ def dispatch_due_retries(
         summary["claimed"] += 1
         summary["reclaimed"] += int(reclaimed)
         attempt_id, token = attempt.id, attempt.claim_token
+        request = ChargeRequest(
+            invoice_id=invoice.id,
+            customer_id=invoice.customer_id,
+            subscription_id=invoice.subscription_id,
+            amount_cents=invoice.total_cents,
+            idempotency_key=attempt.idempotency_key or "",
+        )
 
+        failure_reason = None
         try:
             result = gateway.charge(request)
             success, ref = result.success, result.gateway_ref
-        except GatewayError as exc:
+        except Exception as exc:  # noqa: BLE001 - see below
+            # Any gateway blow-up, not just GatewayError: a bug, a
+            # timeout type we did not model, a serialization error.
+            # The outcome is unknown (the charge may have happened),
+            # so the attempt is recorded failed with the error and
+            # the next backoff, the claim is released by finalizing,
+            # and the retry reuses this attempt's idempotency key so
+            # the gateway cannot debit twice. Nothing stays pending
+            # and one bad invoice does not stop the rest of the run.
+            # BaseException (KeyboardInterrupt/SystemExit) is not
+            # caught: the claim then expires via TTL and is reclaimed
+            # with the same idempotency key.
             summary["errors"] += 1
-            success, ref = False, f"error:{exc}"[:200]
+            success = False
+            failure_reason = f"{type(exc).__name__}: {exc}"[:300]
+            ref = f"error:{failure_reason}"[:200]
         if _finalize_retry(
-            db, attempt_id, token, success=success, gateway_ref=ref, at=at
+            db,
+            attempt_id,
+            token,
+            success=success,
+            gateway_ref=ref,
+            at=at,
+            failure_reason=failure_reason,
         ):
             summary["succeeded" if success else "failed"] += 1
         else:

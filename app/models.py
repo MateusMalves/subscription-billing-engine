@@ -249,5 +249,20 @@ class PaymentAttempt(Base):
     claim_token: Mapped[str | None] = mapped_column(
         String(36), nullable=True, default=None
     )
+    # Stable idempotency key sent to the gateway for this logical
+    # charge. It is persisted with the claim, before the gateway call,
+    # and reused when a stale claim is reclaimed or when the previous
+    # attempt ended in an unknown-outcome error, so a gateway that
+    # honors idempotency keys never debits twice for one retry.
+    idempotency_key: Mapped[str | None] = mapped_column(
+        # Not unique locally: a retry after an unknown-outcome error
+        # is a new attempt row carrying the same key on purpose.
+        String(64), nullable=True, default=None, index=True
+    )
+    # Why an attempt failed when the gateway call itself blew up
+    # (exception type + message, truncated). Null for plain declines.
+    failure_reason: Mapped[str | None] = mapped_column(
+        String(300), nullable=True, default=None
+    )
 
     invoice: Mapped[Invoice] = relationship(back_populates="payment_attempts")

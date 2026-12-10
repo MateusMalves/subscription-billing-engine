@@ -23,3 +23,17 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  # Autonomous dunning worker: periodic retry dispatcher, no external
+  # cron. Safe to scale (atomic claim per invoice); SIGTERM stops it
+  # gracefully after the current cycle. Gateway stays simulated.
+  dunning-worker:
+    build: .
+    command: ["sh", "-c", "alembic upgrade head && python -m app.dunning_worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://billing:billing@db:5432/subscription_billing
+      GRACE_PERIOD_DAYS: "14"
+      DUNNING_WORKER_INTERVAL_SECONDS: "60"
+    depends_on:
+      db:
+        condition: service_healthy
